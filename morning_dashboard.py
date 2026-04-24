@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import time
 import os
 import json
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 # ==================== 配置区域 ====================
 st.set_page_config(
@@ -17,22 +17,17 @@ st.set_page_config(
 # API 配置 - 支持从环境变量或 Streamlit Secrets 读取
 def get_config(key: str, default: Any = None) -> Any:
     """从多个来源获取配置值"""
-    # 优先从 Streamlit secrets 读取（安全处理）
     try:
         if hasattr(st, 'secrets'):
-            # 尝试获取 secrets，失败时静默返回
             secrets_dict = st.secrets.to_dict()
             if key in secrets_dict:
                 return secrets_dict[key]
     except Exception:
-        # secrets 不存在或访问出错，继续尝试其他方式
         pass
     
-    # 其次从环境变量读取
     if key in os.environ:
         return os.environ[key]
     
-    # 默认值
     return default
 
 # 和风天气 API 配置
@@ -41,8 +36,9 @@ HEFENG_CITY_ID = get_config("HEFENG_CITY_ID", "101010100")  # 北京
 
 # 请求配置
 REQUEST_TIMEOUT = 15
-MAX_RETRIES = 3
+MAX_RETRIES = 2
 RETRY_DELAY = 2  # 秒
+MIN_REFRESH_INTERVAL = 10  # 秒 - 最小刷新间隔
 
 # 标准请求头 - 避免被 API 服务器拒绝
 STANDARD_HEADERS = {
@@ -54,32 +50,37 @@ STANDARD_HEADERS = {
 }
 
 # ==================== 模拟数据（备用方案）====================
-MOCK_WEATHER_DATA = [
-    {
-        "日期": datetime.now().strftime("%Y-%m-%d"),
-        "最高温度": 28.0,
-        "最低温度": 18.0,
-        "天气状况": "晴",
-        "风向": "东北风",
-        "风力等级": "3级"
-    },
-    {
-        "日期": (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d"),
-        "最高温度": 26.0,
-        "最低温度": 17.0,
-        "天气状况": "多云",
-        "风向": "东风",
-        "风力等级": "2级"
-    },
-    {
-        "日期": (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d"),
-        "最高温度": 24.0,
-        "最低温度": 16.0,
-        "天气状况": "小雨",
-        "风向": "南风",
-        "风力等级": "4级"
-    }
-]
+def generate_mock_weather_data() -> List[Dict]:
+    """生成天气模拟数据"""
+    today = datetime.now()
+    return [
+        {
+            "日期": today.strftime("%Y-%m-%d"),
+            "最高温度": 28.0,
+            "最低温度": 18.0,
+            "天气状况": "晴",
+            "风向": "东北风",
+            "风力等级": "3级"
+        },
+        {
+            "日期": (today + timedelta(days=1)).strftime("%Y-%m-%d"),
+            "最高温度": 26.0,
+            "最低温度": 17.0,
+            "天气状况": "多云",
+            "风向": "东风",
+            "风力等级": "2级"
+        },
+        {
+            "日期": (today + timedelta(days=2)).strftime("%Y-%m-%d"),
+            "最高温度": 24.0,
+            "最低温度": 16.0,
+            "天气状况": "小雨",
+            "风向": "南风",
+            "风力等级": "4级"
+        }
+    ]
+
+MOCK_WEATHER_DATA = generate_mock_weather_data()
 
 MOCK_NEWS_DATA = [
     {
@@ -145,16 +146,142 @@ MOCK_NEWS_DATA = [
 ]
 
 # ==================== 会话状态初始化 ====================
-if 'weather_data' not in st.session_state:
-    st.session_state.weather_data = None
-if 'news_data' not in st.session_state:
-    st.session_state.news_data = None
-if 'last_update' not in st.session_state:
-    st.session_state.last_update = None
-if 'api_errors' not in st.session_state:
-    st.session_state.api_errors = []
-if 'use_mock_data' not in st.session_state:
-    st.session_state.use_mock_data = False
+def init_session_state():
+    """初始化所有会话状态"""
+    # 数据状态
+    if 'weather_data' not in st.session_state:
+        st.session_state.weather_data = None
+    if 'news_data' not in st.session_state:
+        st.session_state.news_data = None
+    
+    # 缓存数据（用于兜底）
+    if 'cached_weather_data' not in st.session_state:
+        st.session_state.cached_weather_data = None
+    if 'cached_news_data' not in st.session_state:
+        st.session_state.cached_news_data = None
+    
+    # 时间戳和状态
+    if 'last_update' not in st.session_state:
+        st.session_state.last_update = None
+    if 'last_refresh_time' not in st.session_state:
+        st.session_state.last_refresh_time = 0
+    if 'is_refreshing' not in st.session_state:
+        st.session_state.is_refreshing = False
+    
+    # 错误和状态信息
+    if 'api_errors' not in st.session_state:
+        st.session_state.api_errors = []
+    if 'use_mock_data' not in st.session_state:
+        st.session_state.use_mock_data = False
+    if 'refresh_message' not in st.session_state:
+        st.session_state.refresh_message = None
+
+# 确保会话状态初始化
+init_session_state()
+
+# ==================== 数据结构校验函数 ====================
+
+def validate_weather_data(data: Any) -> Tuple[bool, Optional[List[Dict]]]:
+    """
+    严格校验天气数据结构
+    
+    Returns:
+        (是否有效, 处理后的数据或None)
+    """
+    try:
+        # 检查是否为列表
+        if not isinstance(data, list):
+            return False, None
+        
+        if len(data) == 0:
+            return False, None
+        
+        validated_data = []
+        
+        for item in data:
+            # 检查是否为字典
+            if not isinstance(item, dict):
+                continue
+            
+            # 检查必需字段
+            required_fields = ["日期", "最高温度", "最低温度"]
+            if not all(field in item for field in required_fields):
+                continue
+            
+            # 类型校验
+            try:
+                validated_item = {
+                    "日期": str(item.get("日期", "")),
+                    "最高温度": float(item.get("最高温度", 0)),
+                    "最低温度": float(item.get("最低温度", 0)),
+                    "天气状况": str(item.get("天气状况", "未知")),
+                    "风向": str(item.get("风向", "未知")),
+                    "风力等级": str(item.get("风力等级", "未知"))
+                }
+                validated_data.append(validated_item)
+            except (ValueError, TypeError):
+                continue
+        
+        if len(validated_data) == 0:
+            return False, None
+        
+        return True, validated_data
+        
+    except Exception:
+        return False, None
+
+
+def validate_news_data(data: Any) -> Tuple[bool, Optional[List[Dict]]]:
+    """
+    严格校验新闻数据结构
+    
+    Returns:
+        (是否有效, 处理后的数据或None)
+    """
+    try:
+        # 检查是否为列表
+        if not isinstance(data, list):
+            return False, None
+        
+        if len(data) == 0:
+            return False, None
+        
+        validated_data = []
+        
+        for item in data:
+            # 检查是否为字典
+            if not isinstance(item, dict):
+                continue
+            
+            # 检查必需字段
+            required_fields = ["标题"]
+            if not all(field in item for field in required_fields):
+                continue
+            
+            # 检查标题是否为空
+            title = str(item.get("标题", "")).strip()
+            if not title:
+                continue
+            
+            # 类型校验
+            try:
+                validated_item = {
+                    "标题": title,
+                    "热度": str(item.get("热度", "未知")),
+                    "来源": str(item.get("来源", "未知")),
+                    "链接": str(item.get("链接", ""))
+                }
+                validated_data.append(validated_item)
+            except (ValueError, TypeError):
+                continue
+        
+        if len(validated_data) == 0:
+            return False, None
+        
+        return True, validated_data
+        
+    except Exception:
+        return False, None
 
 # ==================== 核心工具函数 ====================
 
@@ -167,18 +294,7 @@ def make_request_with_retry(
     timeout: int = REQUEST_TIMEOUT
 ) -> Optional[Dict]:
     """
-    带重试机制的 HTTP 请求函数
-    
-    Args:
-        url: 请求 URL
-        method: HTTP 方法
-        headers: 请求头
-        params: 查询参数
-        max_retries: 最大重试次数
-        timeout: 超时时间（秒）
-    
-    Returns:
-        解析后的 JSON 数据，失败返回 None
+    带重试机制的 HTTP 请求函数 - 安全版本
     """
     if headers is None:
         headers = STANDARD_HEADERS.copy()
@@ -225,7 +341,7 @@ def make_request_with_retry(
                 continue
                 
         except requests.exceptions.ConnectionError as e:
-            last_error = f"连接错误 (尝试 {attempt + 1}/{max_retries}): {str(e)}"
+            last_error = f"连接错误 (尝试 {attempt + 1}/{max_retries})"
             if attempt < max_retries - 1:
                 time.sleep(RETRY_DELAY * (attempt + 1))
                 continue
@@ -235,14 +351,17 @@ def make_request_with_retry(
             
             # 处理 403 权限错误
             if status_code == 403:
-                last_error = f"权限被拒绝 (403)：请检查 API Key 或 IP/域名授权"
+                last_error = "权限被拒绝 (403)：请检查 API Key 或 IP/域名授权"
                 # 403 错误通常不需要重试，直接返回
                 return None
             elif status_code == 401:
-                last_error = f"未授权 (401)：API Key 无效或已过期"
+                last_error = "未授权 (401)：API Key 无效或已过期"
                 return None
             elif status_code == 404:
-                last_error = f"接口不存在 (404)：请检查 API 地址"
+                last_error = "接口不存在 (404)：请检查 API 地址"
+                return None
+            elif status_code == 429:
+                last_error = "请求过于频繁 (429)：请稍后重试"
                 return None
             elif status_code >= 500:
                 last_error = f"服务器错误 ({status_code}) (尝试 {attempt + 1}/{max_retries})"
@@ -250,7 +369,7 @@ def make_request_with_retry(
                     time.sleep(RETRY_DELAY * (attempt + 1))
                     continue
             else:
-                last_error = f"HTTP 错误 ({status_code}): {str(e)}"
+                last_error = f"HTTP 错误 ({status_code})"
                 if attempt < max_retries - 1:
                     time.sleep(RETRY_DELAY * (attempt + 1))
                     continue
@@ -273,15 +392,12 @@ def make_request_with_retry(
 def fetch_weather_data_cached(api_key: str, city_id: str) -> Optional[List[Dict]]:
     """
     缓存的天气数据获取函数
-    使用 Streamlit 缓存装饰器，1小时内不重复请求
     """
     # 检查是否使用了占位符 Key
     if api_key == "YOUR_HEFENG_API_KEY" or not api_key:
-        st.session_state.api_errors.append("和风天气 API Key 未配置，使用模拟数据")
+        st.session_state.api_errors.append("和风天气 API Key 未配置")
         return None
     
-    # 和风天气 API - 3天天气预报
-    # 注意：免费版使用 devapi.qweather.com，付费版使用 api.qweather.com
     base_url = "https://devapi.qweather.com/v7/weather/3d"
     
     params = {
@@ -293,14 +409,13 @@ def fetch_weather_data_cached(api_key: str, city_id: str) -> Optional[List[Dict]
     data = make_request_with_retry(
         url=base_url,
         params=params,
-        max_retries=2  # 天气 API 重试 2 次
+        max_retries=2
     )
     
     if data is None:
         return None
     
     # 解析和风天气响应
-    # 和风天气返回 code: "200" 表示成功
     code = data.get("code", "")
     
     if code == "200":
@@ -321,7 +436,11 @@ def fetch_weather_data_cached(api_key: str, city_id: str) -> Optional[List[Dict]
                 st.session_state.api_errors.append(f"天气数据解析错误: {str(e)}")
                 continue
         
-        return processed_data if processed_data else None
+        # 校验处理后的数据
+        is_valid, validated_data = validate_weather_data(processed_data)
+        if is_valid:
+            return validated_data
+        return None
     
     else:
         # 和风天气错误码处理
@@ -340,20 +459,28 @@ def fetch_weather_data_cached(api_key: str, city_id: str) -> Optional[List[Dict]
         return None
 
 
-def get_weather_data() -> Optional[List[Dict]]:
-    """获取天气数据的主函数"""
-    st.session_state.api_errors = []
-    
+def get_weather_data_safe() -> Optional[List[Dict]]:
+    """
+    安全获取天气数据 - 带缓存兜底
+    """
     # 尝试获取真实数据
     weather_data = fetch_weather_data_cached(HEFENG_WEATHER_KEY, HEFENG_CITY_ID)
     
     if weather_data:
+        # 更新缓存
+        st.session_state.cached_weather_data = weather_data
         st.session_state.use_mock_data = False
         return weather_data
     else:
-        # 使用模拟数据作为备用
+        # 尝试使用历史缓存数据
+        if st.session_state.cached_weather_data:
+            st.session_state.api_errors.append("API 调用失败，使用缓存数据")
+            st.session_state.use_mock_data = False
+            return st.session_state.cached_weather_data
+        
+        # 使用模拟数据作为最后兜底
         st.session_state.use_mock_data = True
-        return MOCK_WEATHER_DATA.copy()
+        return generate_mock_weather_data()
 
 # ==================== 新闻数据获取 ====================
 
@@ -361,27 +488,23 @@ def get_weather_data() -> Optional[List[Dict]]:
 def fetch_news_data_cached() -> Optional[List[Dict]]:
     """
     缓存的新闻数据获取函数
-    尝试多个数据源，30分钟内不重复请求
     """
     all_news = []
     
-    # 数据源配置 - 多个备选数据源
+    # 数据源配置
     news_sources = [
-        # 数据源 1: 免费热搜聚合 API (知乎热榜)
         {
             "name": "知乎热榜",
             "url": "https://api.vvhan.com/api/hotlist",
             "params": {"type": "zhihuHot"},
             "source_name": "知乎"
         },
-        # 数据源 2: 免费热搜聚合 API (微博热搜)
         {
             "name": "微博热搜",
             "url": "https://api.vvhan.com/api/hotlist",
             "params": {"type": "wbHot"},
             "source_name": "微博"
         },
-        # 数据源 3: 百度热搜
         {
             "name": "百度热搜",
             "url": "https://api.vvhan.com/api/hotlist",
@@ -395,7 +518,7 @@ def fetch_news_data_cached() -> Optional[List[Dict]]:
             data = make_request_with_retry(
                 url=source["url"],
                 params=source["params"],
-                max_retries=2
+                max_retries=1
             )
             
             if data is None:
@@ -415,7 +538,7 @@ def fetch_news_data_cached() -> Optional[List[Dict]]:
             # 处理新闻项
             count = 0
             for item in news_items:
-                if count >= 4:  # 每个源取前4条
+                if count >= 4:
                     break
                 
                 title = item.get("title", item.get("hot_word", item.get("name", "")))
@@ -442,7 +565,7 @@ def fetch_news_data_cached() -> Optional[List[Dict]]:
                 count += 1
                 
         except Exception as e:
-            st.session_state.api_errors.append(f"{source['name']} 数据处理错误: {str(e)}")
+            st.session_state.api_errors.append(f"{source['name']} 数据处理错误")
             continue
     
     # 去重
@@ -454,172 +577,294 @@ def fetch_news_data_cached() -> Optional[List[Dict]]:
             seen_titles.add(title)
             unique_news.append(news)
     
-    return unique_news[:10] if unique_news else None
+    # 校验数据
+    is_valid, validated_data = validate_news_data(unique_news)
+    if is_valid:
+        return validated_data[:10]
+    
+    return None
 
 
-def get_news_data() -> Optional[List[Dict]]:
-    """获取新闻数据的主函数"""
+def get_news_data_safe() -> Optional[List[Dict]]:
+    """
+    安全获取新闻数据 - 带缓存兜底
+    """
     # 尝试获取真实数据
     news_data = fetch_news_data_cached()
     
     if news_data:
+        # 更新缓存
+        st.session_state.cached_news_data = news_data
         st.session_state.use_mock_data = False
         return news_data
     else:
-        # 使用模拟数据作为备用
+        # 尝试使用历史缓存数据
+        if st.session_state.cached_news_data:
+            st.session_state.api_errors.append("新闻 API 调用失败，使用缓存数据")
+            st.session_state.use_mock_data = False
+            return st.session_state.cached_news_data
+        
+        # 使用模拟数据作为最后兜底
         st.session_state.use_mock_data = True
         return MOCK_NEWS_DATA.copy()
 
+# ==================== 防抖限流机制 ====================
+
+def can_refresh() -> Tuple[bool, str]:
+    """
+    检查是否可以执行刷新
+    
+    Returns:
+        (是否可以刷新, 提示消息)
+    """
+    # 检查是否正在刷新
+    if st.session_state.is_refreshing:
+        return False, "正在刷新中，请稍候..."
+    
+    # 检查最小刷新间隔
+    current_time = time.time()
+    time_since_last_refresh = current_time - st.session_state.last_refresh_time
+    
+    if time_since_last_refresh < MIN_REFRESH_INTERVAL:
+        wait_seconds = int(MIN_REFRESH_INTERVAL - time_since_last_refresh) + 1
+        return False, f"刷新过于频繁，请等待 {wait_seconds} 秒后再试"
+    
+    return True, ""
+
 # ==================== 刷新数据函数 ====================
 
-def refresh_data():
-    """刷新所有数据"""
-    # 清除缓存
-    fetch_weather_data_cached.clear()
-    fetch_news_data_cached.clear()
+def safe_refresh_data():
+    """
+    安全的刷新数据函数 - 带防抖限流和异常保护
+    """
+    # 检查是否可以刷新
+    can_do, message = can_refresh()
     
-    # 重新获取数据
-    with st.spinner("正在刷新数据..."):
-        st.session_state.weather_data = get_weather_data()
-        st.session_state.news_data = get_news_data()
+    if not can_do:
+        st.session_state.refresh_message = message
+        return
+    
+    # 设置刷新状态锁
+    st.session_state.is_refreshing = True
+    st.session_state.api_errors = []
+    
+    try:
+        # 清除缓存
+        fetch_weather_data_cached.clear()
+        fetch_news_data_cached.clear()
+        
+        # 重新获取数据
+        st.session_state.weather_data = get_weather_data_safe()
+        st.session_state.news_data = get_news_data_safe()
         st.session_state.last_update = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        st.session_state.last_refresh_time = time.time()
+        
+        st.session_state.refresh_message = "数据刷新完成！"
+        
+    except Exception as e:
+        st.session_state.refresh_message = f"刷新过程中发生错误: {str(e)}"
+        st.session_state.api_errors.append(f"刷新异常: {str(e)}")
+        
+        # 确保有数据可用
+        if st.session_state.weather_data is None:
+            if st.session_state.cached_weather_data:
+                st.session_state.weather_data = st.session_state.cached_weather_data
+            else:
+                st.session_state.weather_data = generate_mock_weather_data()
+                st.session_state.use_mock_data = True
+        
+        if st.session_state.news_data is None:
+            if st.session_state.cached_news_data:
+                st.session_state.news_data = st.session_state.cached_news_data
+            else:
+                st.session_state.news_data = MOCK_NEWS_DATA.copy()
+                st.session_state.use_mock_data = True
+                
+    finally:
+        # 释放刷新状态锁
+        st.session_state.is_refreshing = False
 
 # ==================== 页面渲染 ====================
 
-# 页面标题
-st.title("🌅 个人早报仪表盘")
-st.markdown("---")
-
-# 顶部操作区
-col1, col2, col3 = st.columns([2, 2, 1])
-with col1:
-    if st.button("🔄 刷新数据", type="primary", use_container_width=True):
-        refresh_data()
-        st.success("数据刷新完成！")
-
-with col3:
-    if st.session_state.last_update:
-        st.caption(f"最后更新: {st.session_state.last_update}")
-
-# 显示数据来源状态
-if st.session_state.use_mock_data:
-    st.warning("⚠️ 当前使用模拟数据（API 调用失败或未配置）")
-
-st.markdown("---")
-
-# 初始加载数据
-if st.session_state.weather_data is None or st.session_state.news_data is None:
-    refresh_data()
-
-# 主内容区 - 两栏布局
-left_col, right_col = st.columns([1, 1])
-
-# 左侧：天气信息
-with left_col:
-    st.header("🌡️ 天气预报")
-    
-    if st.session_state.weather_data:
-        # 创建数据框
-        weather_df = pd.DataFrame(st.session_state.weather_data)
+def render_safe():
+    """
+    安全渲染页面 - 全局异常保护
+    """
+    try:
+        # 页面标题
+        st.title("🌅 个人早报仪表盘")
+        st.markdown("---")
         
-        # 显示当前天气概览
-        try:
-            today = weather_df.iloc[0]
-            st.metric(
-                label=f"今日天气 ({today['日期']})",
-                value=f"{today['天气状况']}",
-                delta=f"最高 {today['最高温度']}°C / 最低 {today['最低温度']}°C"
-            )
+        # 顶部操作区
+        col1, col2, col3 = st.columns([2, 2, 1])
+        with col1:
+            # 刷新按钮 - 带状态显示
+            button_label = "🔄 刷新数据"
+            if st.session_state.is_refreshing:
+                button_label = "⏳ 正在刷新..."
             
-            st.info(f"风向: {today['风向']} | 风力等级: {today['风力等级']}")
+            # 禁用按钮的条件
+            can_do, _ = can_refresh()
+            button_disabled = st.session_state.is_refreshing or not can_do
             
-            # 绘制温度趋势图
-            st.subheader("📈 气温趋势")
-            chart_data = weather_df.melt(
-                id_vars=["日期"],
-                value_vars=["最高温度", "最低温度"],
-                var_name="温度类型",
-                value_name="温度 (°C)"
-            )
+            if st.button(button_label, type="primary", use_container_width=True, disabled=button_disabled):
+                safe_refresh_data()
+                
+                # 显示刷新消息
+                if st.session_state.refresh_message:
+                    if "完成" in st.session_state.refresh_message:
+                        st.success(st.session_state.refresh_message)
+                    else:
+                        st.warning(st.session_state.refresh_message)
+                        st.session_state.refresh_message = None
+        
+        with col3:
+            if st.session_state.last_update:
+                st.caption(f"最后更新: {st.session_state.last_update}")
+        
+        # 显示数据来源状态
+        if st.session_state.use_mock_data:
+            st.warning("⚠️ 当前使用模拟数据（API 调用失败或未配置）")
+        
+        st.markdown("---")
+        
+        # 初始加载数据
+        if st.session_state.weather_data is None or st.session_state.news_data is None:
+            safe_refresh_data()
+        
+        # 主内容区 - 两栏布局
+        left_col, right_col = st.columns([1, 1])
+        
+        # 左侧：天气信息
+        with left_col:
+            st.header("🌡️ 天气预报")
             
-            st.line_chart(
-                chart_data.set_index("日期"),
-                color=["#FF6B6B", "#4ECDC4"]
-            )
-            
-            # 穿衣建议
-            st.subheader("👔 穿衣建议")
-            avg_temp = (today["最高温度"] + today["最低温度"]) / 2
-            
-            if avg_temp > 28:
-                clothing_advice = "炎热天气，建议穿着轻薄透气的衣物，如短袖、短裤，注意防晒。"
-            elif avg_temp > 20:
-                clothing_advice = "温暖舒适，建议穿着长袖衬衫、薄外套或连衣裙。"
-            elif avg_temp > 10:
-                clothing_advice = "凉爽天气，建议穿着夹克、毛衣等保暖衣物。"
-            else:
-                clothing_advice = "寒冷天气，建议穿着厚外套、羽绒服，注意保暖。"
-            
-            st.success(clothing_advice)
-            
-        except Exception as e:
-            st.error(f"天气数据展示错误: {str(e)}")
-    else:
-        st.warning("无法获取天气数据，请稍后重试")
-
-# 右侧：新闻热搜
-with right_col:
-    st.header("🔥 新闻热搜")
-    
-    if st.session_state.news_data:
-        # 显示热搜列表
-        for idx, news in enumerate(st.session_state.news_data, 1):
-            try:
-                with st.expander(f"{idx}. {news['标题']}", expanded=(idx <= 3)):
-                    col_news1, col_news2 = st.columns([3, 1])
-                    with col_news1:
-                        st.markdown(f"**来源:** {news['来源']}")
-                    with col_news2:
-                        st.markdown(f"**热度:** {news['热度']}")
+            if st.session_state.weather_data:
+                try:
+                    # 创建数据框 - 带安全校验
+                    weather_df = pd.DataFrame(st.session_state.weather_data)
                     
-                    if news.get('链接'):
-                        st.markdown(f"[查看详情]({news['链接']})")
-            except Exception as e:
-                st.error(f"新闻展示错误: {str(e)}")
-    else:
-        st.warning("无法获取新闻数据，请稍后重试")
+                    # 显示当前天气概览
+                    today = weather_df.iloc[0]
+                    st.metric(
+                        label=f"今日天气 ({today['日期']})",
+                        value=f"{today['天气状况']}",
+                        delta=f"最高 {today['最高温度']}°C / 最低 {today['最低温度']}°C"
+                    )
+                    
+                    st.info(f"风向: {today['风向']} | 风力等级: {today['风力等级']}")
+                    
+                    # 绘制温度趋势图
+                    st.subheader("📈 气温趋势")
+                    try:
+                        chart_data = weather_df.melt(
+                            id_vars=["日期"],
+                            value_vars=["最高温度", "最低温度"],
+                            var_name="温度类型",
+                            value_name="温度 (°C)"
+                        )
+                        
+                        st.line_chart(
+                            chart_data.set_index("日期"),
+                            color=["#FF6B6B", "#4ECDC4"]
+                        )
+                    except Exception as e:
+                        st.warning(f"图表绘制出错: {str(e)}")
+                    
+                    # 穿衣建议
+                    st.subheader("👔 穿衣建议")
+                    try:
+                        avg_temp = (today["最高温度"] + today["最低温度"]) / 2
+                        
+                        if avg_temp > 28:
+                            clothing_advice = "炎热天气，建议穿着轻薄透气的衣物，如短袖、短裤，注意防晒。"
+                        elif avg_temp > 20:
+                            clothing_advice = "温暖舒适，建议穿着长袖衬衫、薄外套或连衣裙。"
+                        elif avg_temp > 10:
+                            clothing_advice = "凉爽天气，建议穿着夹克、毛衣等保暖衣物。"
+                        else:
+                            clothing_advice = "寒冷天气，建议穿着厚外套、羽绒服，注意保暖。"
+                        
+                        st.success(clothing_advice)
+                    except Exception:
+                        st.success("暂无穿衣建议")
+                        
+                except Exception as e:
+                    st.error(f"天气数据展示出错: {str(e)}")
+            else:
+                st.warning("无法获取天气数据")
+        
+        # 右侧：新闻热搜
+        with right_col:
+            st.header("🔥 新闻热搜")
+            
+            if st.session_state.news_data:
+                try:
+                    # 显示热搜列表
+                    for idx, news in enumerate(st.session_state.news_data, 1):
+                        try:
+                            with st.expander(f"{idx}. {news['标题']}", expanded=(idx <= 3)):
+                                col_news1, col_news2 = st.columns([3, 1])
+                                with col_news1:
+                                    st.markdown(f"**来源:** {news.get('来源', '未知')}")
+                                with col_news2:
+                                    st.markdown(f"**热度:** {news.get('热度', '未知')}")
+                                
+                                if news.get('链接'):
+                                    st.markdown(f"[查看详情]({news['链接']})")
+                        except Exception:
+                            continue
+                except Exception as e:
+                    st.error(f"新闻展示出错: {str(e)}")
+            else:
+                st.warning("无法获取新闻数据")
+        
+        # 底部信息
+        st.markdown("---")
+        
+        # API 配置提示
+        with st.expander("⚙️ 配置说明", expanded=False):
+            st.markdown("""
+            **和风天气 API 配置步骤：
+            
+            1. 访问 [和风天气开发者平台](https://dev.qweather.com/) 注册账号
+            2. 免费获取 API Key（个人开发者免费额度：1000次/天）
+            3. 在控制台配置 IP 白名单或域名授权
+            4. 创建 `.streamlit/secrets.toml` 文件配置：
+            ```toml
+            HEFENG_WEATHER_KEY = "你的APIKey"
+            HEFENG_CITY_ID = "101010100"
+            ```
+            
+            **常用城市ID：**
+            - 北京: 101010100
+            - 上海: 101020100
+            - 广州: 101280101
+            - 深圳: 101280601
+            
+            **注意：** 即使不配置 API Key，应用也会使用模拟数据正常运行。
+            """)
+        
+        # 错误日志（仅在有错误时显示）
+        if st.session_state.api_errors:
+            with st.expander("❌ API 调用日志", expanded=False):
+                for error in st.session_state.api_errors:
+                    st.warning(error)
+        
+        # 底部版权信息
+        st.caption(f"📌 提示：刷新间隔限制 {MIN_REFRESH_INTERVAL} 秒，数据自动缓存。API 故障时自动使用缓存或模拟数据。")
+        
+    except Exception as e:
+        # 全局异常捕获 - 最后防线
+        st.error(f"页面渲染发生严重错误: {str(e)}")
+        st.info("应用将使用模拟数据继续运行...")
+        
+        # 确保有数据可用
+        if st.session_state.weather_data is None:
+            st.session_state.weather_data = generate_mock_weather_data()
+        if st.session_state.news_data is None:
+            st.session_state.news_data = MOCK_NEWS_DATA.copy()
+        st.session_state.use_mock_data = True
 
-# 底部信息
-st.markdown("---")
-
-# API 配置提示
-if st.expander("⚙️ 配置说明", expanded=False):
-    st.markdown("""
-    **和风天气 API 配置步骤：
-    
-    1. 访问 [和风天气开发者平台](https://dev.qweather.com/) 注册账号
-    2. 免费获取 API Key（个人开发者免费额度：1000次/天）
-    3. 在控制台配置 IP 白名单或域名授权
-    4. 创建 `.streamlit/secrets.toml` 文件配置：
-    ```toml
-    HEFENG_WEATHER_KEY = "你的APIKey"
-    HEFENG_CITY_ID = "101010100"
-    ```
-    
-    **常用城市ID：**
-    - 北京: 101010100
-    - 上海: 101020100
-    - 广州: 101280101
-    - 深圳: 101280601
-    
-    **注意：** 即使不配置 API Key，应用也会使用模拟数据正常运行。
-    """)
-
-# 错误日志（仅在有错误时显示）
-if st.session_state.api_errors:
-    with st.expander("❌ API 调用日志", expanded=False):
-        for error in st.session_state.api_errors:
-            st.warning(error)
-
-# 底部版权信息
-st.caption("📌 提示：数据每30分钟自动缓存，点击刷新按钮可手动更新。即使外部 API 故障时，应用会自动使用模拟数据保证核心功能可用。")
+# 执行安全渲染
+render_safe()
